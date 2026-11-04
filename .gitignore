@@ -1,0 +1,38 @@
+.env
+*.pyc
+__pycache__/
+.venv/
+.dart_tool/
+build/
+.idea/
+.vscode/
+*.log
+node_modules/
+database/backups/*
+!database/backups/.gitkeep
+
+# Environment and secrets
+.env.*
+!.env.example
+*.secret
+credentials.json
+secrets.json
+
+# Signing keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# Local databases and temporary files
+*.sqlite
+*.sqlite3
+*.db
+.DS_Store
+Thumbs.db
+
+# Private deployment configuration
+terraform.tfstate
+terraform.tfstate.*
