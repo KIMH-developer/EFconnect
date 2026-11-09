@@ -1,12 +1,19 @@
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
-from pymongo.errors import DuplicateKeyError
 
 from app.core.database import get_db
 from app.core.permissions import get_current_user
-from app.utils.mongo import ser
+from app.repositories.follow_request_repository import (
+    approve_follow_request,
+    cancel_follow_request,
+    create_follow_request,
+    list_incoming_requests,
+    mark_follow_request_unfollowed,
+    reject_follow_request,
+)
+from app.utils.mongo import oid, ser
 
 router = APIRouter(prefix="/profiles", tags=["profiles"])
 HIDDEN = {"password_hash": 0, "email": 0, "date_of_birth": 0}
@@ -20,50 +27,175 @@ class ProfileUpdate(BaseModel):
 
 
 @router.patch("/me")
-async def update_me(body: ProfileUpdate, user=Depends(get_current_user), db=Depends(get_db)):
+async def update_me(
+    body: ProfileUpdate,
+    user=Depends(get_current_user),
+    db=Depends(get_db),
+):
     changes = body.model_dump(exclude_none=True)
     if changes:
-        await db.users.update_one({"_id": user["_id"]}, {"$set": changes})
+        await db.users.update_one(
+            {"_id": user["_id"]},
+            {"$set": changes},
+        )
     fresh = await db.users.find_one({"_id": user["_id"]}, HIDDEN)
     return ser(fresh)
 
 
-@router.get("/{username}")
-async def get_profile(username: str, viewer=Depends(get_current_user), db=Depends(get_db)):
-    u = await db.users.find_one({"username": username.lower(), "status": "active"}, HIDDEN)
-    if not u:
-        raise HTTPException(404, "Profile not found")
-    out = ser(u)
-    out["followers"] = await db.follows.count_documents({"followee_id": u["_id"]})
-    out["following"] = await db.follows.count_documents({"follower_id": u["_id"]})
-    out["posts"] = await db.posts.count_documents({"author_id": u["_id"]})
-    out["is_following"] = bool(
-        await db.follows.find_one({"follower_id": viewer["_id"], "followee_id": u["_id"]})
+@router.get("/follow-requests/incoming")
+async def incoming_follow_requests(
+    limit: int = Query(50, ge=1, le=100),
+    user=Depends(get_current_user),
+    db=Depends(get_db),
+):
+    requests = await list_incoming_requests(db, user["_id"], limit)
+    return {"requests": [ser(request) for request in requests]}
+
+
+@router.post("/follow-requests/{request_id}/approve")
+async def approve_request(
+    request_id: str,
+    user=Depends(get_current_user),
+    db=Depends(get_db),
+):
+    approved = await approve_follow_request(
+        db, oid(request_id), user["_id"]
     )
-    # TODO: hide posts for private accounts unless the viewer is an approved follower.
+    if not approved:
+        raise HTTPException(404, "Pending follow request not found")
+    return {"status": "approved"}
+
+
+@router.post("/follow-requests/{request_id}/reject")
+async def reject_request(
+    request_id: str,
+    user=Depends(get_current_user),
+    db=Depends(get_db),
+):
+    rejected = await reject_follow_request(
+        db, oid(request_id), user["_id"]
+    )
+    if not rejected:
+        raise HTTPException(404, "Pending follow request not found")
+    return {"status": "rejected"}
+
+
+@router.get("/{username}")
+async def get_profile(
+    username: str,
+    viewer=Depends(get_current_user),
+    db=Depends(get_db),
+):
+    profile = await db.users.find_one(
+        {"username": username.lower(), "status": "active"},
+        HIDDEN,
+    )
+    if not profile:
+        raise HTTPException(404, "Profile not found")
+
+    is_following = bool(await db.follows.find_one({
+        "follower_id": viewer["_id"],
+        "followee_id": profile["_id"],
+    }))
+
+    pending = await db.follow_requests.find_one({
+        "requester_id": viewer["_id"],
+        "target_id": profile["_id"],
+        "status": "pending",
+    })
+
+    out = ser(profile)
+    out["followers"] = await db.follows.count_documents({
+        "followee_id": profile["_id"],
+    })
+    out["following"] = await db.follows.count_documents({
+        "follower_id": profile["_id"],
+    })
+    out["posts"] = await db.posts.count_documents({
+        "author_id": profile["_id"],
+    })
+    out["is_following"] = is_following
+    out["has_pending_follow_request"] = bool(pending)
+    out["follow_request_status"] = (
+        "following" if is_following
+        else "pending" if pending
+        else None
+    )
     return out
 
 
-@router.post("/{username}/follow", status_code=204, response_class=Response)
-async def follow(username: str, user=Depends(get_current_user), db=Depends(get_db)):
-    target = await db.users.find_one({"username": username.lower()}, {"_id": 1})
+@router.post("/{username}/follow")
+async def follow(
+    username: str,
+    user=Depends(get_current_user),
+    db=Depends(get_db),
+):
+    target = await db.users.find_one(
+        {"username": username.lower(), "status": "active"},
+        {"_id": 1, "is_private": 1},
+    )
     if not target:
         raise HTTPException(404, "Profile not found")
+
     if target["_id"] == user["_id"]:
         raise HTTPException(422, "You cannot follow yourself")
-    try:
-        await db.follows.insert_one(
-            {"follower_id": user["_id"], "followee_id": target["_id"],
-             "created_at": datetime.now(timezone.utc)}
-        )
-    except DuplicateKeyError:
-        pass
-    return Response(status_code=204)
+
+    existing = await db.follows.find_one({
+        "follower_id": user["_id"],
+        "followee_id": target["_id"],
+    })
+    if existing:
+        return {"status": "following"}
+
+    if target.get("is_private", False):
+        try:
+            await create_follow_request(db, user["_id"], target["_id"])
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"status": "requested"}
+
+    await db.follows.update_one(
+        {
+            "follower_id": user["_id"],
+            "followee_id": target["_id"],
+        },
+        {
+            "$setOnInsert": {
+                "follower_id": user["_id"],
+                "followee_id": target["_id"],
+                "created_at": datetime.now(timezone.utc),
+            }
+        },
+        upsert=True,
+    )
+
+    await cancel_follow_request(db, user["_id"], target["_id"])
+    return {"status": "following"}
 
 
 @router.delete("/{username}/follow", status_code=204, response_class=Response)
-async def unfollow(username: str, user=Depends(get_current_user), db=Depends(get_db)):
-    target = await db.users.find_one({"username": username.lower()}, {"_id": 1})
-    if target:
-        await db.follows.delete_one({"follower_id": user["_id"], "followee_id": target["_id"]})
+async def unfollow(
+    username: str,
+    user=Depends(get_current_user),
+    db=Depends(get_db),
+):
+    target = await db.users.find_one(
+        {"username": username.lower()},
+        {"_id": 1},
+    )
+
+    if target and target["_id"] != user["_id"]:
+        await db.follows.delete_one({
+            "follower_id": user["_id"],
+            "followee_id": target["_id"],
+        })
+
+        await mark_follow_request_unfollowed(
+            db, user["_id"], target["_id"]
+        )
+
+        await cancel_follow_request(
+            db, user["_id"], target["_id"]
+        )
+
     return Response(status_code=204)

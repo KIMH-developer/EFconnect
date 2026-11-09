@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 from app.core.database import get_db
 from app.core.permissions import get_current_user
+from app.services.content_access import get_viewable_post
 from app.utils.mongo import oid, ser
 
 router = APIRouter(prefix="/posts", tags=["posts"])
@@ -37,7 +38,5 @@ async def create_post(body: PostIn, user=Depends(get_current_user), db=Depends(g
 
 @router.get("/{post_id}")
 async def get_post(post_id: str, user=Depends(get_current_user), db=Depends(get_db)):
-    doc = await db.posts.find_one({"_id": oid(post_id)})
-    if not doc:
-        raise HTTPException(404, "Post not found")
+    doc = await get_viewable_post(db, user, oid(post_id))
     return ser(doc)

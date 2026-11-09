@@ -28,6 +28,12 @@ class Settings(BaseSettings):
 
     public_api_url: str = "http://127.0.0.1:8000"
 
+    r2_access_key_id: str = ""
+    r2_secret_access_key: str = ""
+    r2_endpoint_url: str = ""
+    r2_bucket_name: str = ""
+    r2_region: str = "auto"
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 
